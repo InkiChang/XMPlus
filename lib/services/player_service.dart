@@ -66,6 +66,43 @@ class _DownloadDeclined extends DownloadStopped {
   const _DownloadDeclined();
 }
 
+/// Replace only consecutive progress samples, never device state boundaries.
+class _PendingAudioObservation {
+  _PendingAudioObservation(
+    this.snapshot,
+    this.seekRevision,
+    this.advanceIntent,
+    this.stateAlreadyRecorded,
+  ) {
+    AppLog.instance.trace(
+      "lib/services/player_service.dart::_PendingAudioObservation.new",
+    );
+  }
+
+  AudioSnapshot snapshot;
+  final int seekRevision, advanceIntent;
+  final bool stateAlreadyRecorded;
+
+  bool canReplace(_PendingAudioObservation next) {
+    AppLog.instance.trace(
+      "lib/services/player_service.dart::_PendingAudioObservation.canReplace",
+    );
+
+    final before = snapshot, after = next.snapshot;
+    return before.error == null &&
+        after.error == null &&
+        !before.completed &&
+        !after.completed &&
+        before.epoch == after.epoch &&
+        seekRevision == next.seekRevision &&
+        advanceIntent == next.advanceIntent &&
+        stateAlreadyRecorded == next.stateAlreadyRecorded &&
+        before.playing == after.playing &&
+        before.buffering == after.buffering &&
+        before.duration == after.duration;
+  }
+}
+
 class PlayerService {
   PlayerService({
     required this.storage,
@@ -110,22 +147,14 @@ class PlayerService {
           speed: rate,
         );
       }
-      _background(() {
-        AppLog.instance.trace(
-          "lib/services/player_service.dart::PlayerService.new.closure#1.closure#1",
-        );
-        return _commands.synchronized(() {
-          AppLog.instance.trace(
-            "lib/services/player_service.dart::PlayerService.new.closure#1.closure#1.closure#1",
-          );
-          return _observe(
-            snapshot,
-            seekRevision: seekRevision,
-            advanceIntent: advanceIntent,
-            stateAlreadyRecorded: recorded,
-          );
-        });
-      }, recordedFailure: snapshot.failureRecorded ? snapshot.failure : null);
+      _queueObservation(
+        _PendingAudioObservation(
+          snapshot,
+          seekRevision,
+          advanceIntent,
+          recorded,
+        ),
+      );
     });
     _downloadEvents = downloads.changes.listen((_) {
       AppLog.instance.trace(
@@ -194,6 +223,7 @@ class PlayerService {
   final DateTime Function() _clock;
   final PlaybackPolicy policy;
   final Lock _commands = Lock();
+  _PendingAudioObservation? _pendingObservation;
   final _changes = StreamController<void>.broadcast();
   late final OfficialProgress _official;
   late final StreamSubscription<AudioSnapshot> _driverEvents;
@@ -2861,6 +2891,45 @@ class PlayerService {
 
         if (identical(_prefetchFlight, flight)) _prefetchFlight = null;
       }),
+    );
+  }
+
+  void _queueObservation(_PendingAudioObservation observation) {
+    AppLog.instance.trace(
+      "lib/services/player_service.dart::PlayerService._queueObservation",
+    );
+
+    final pending = _pendingObservation;
+    if (pending != null && pending.canReplace(observation)) {
+      pending.snapshot = observation.snapshot;
+      return;
+    }
+    // A new state/revision gets its own ordered slot. Its progress may be
+    // refreshed until that slot runs; older progress never grows a disk backlog.
+    _pendingObservation = observation;
+    _background(
+      () {
+        AppLog.instance.trace(
+          "lib/services/player_service.dart::PlayerService._queueObservation.closure#1",
+        );
+        return _commands.synchronized(() {
+          AppLog.instance.trace(
+            "lib/services/player_service.dart::PlayerService._queueObservation.closure#1.closure#1",
+          );
+          if (identical(_pendingObservation, observation)) {
+            _pendingObservation = null;
+          }
+          return _observe(
+            observation.snapshot,
+            seekRevision: observation.seekRevision,
+            advanceIntent: observation.advanceIntent,
+            stateAlreadyRecorded: observation.stateAlreadyRecorded,
+          );
+        });
+      },
+      recordedFailure: observation.snapshot.failureRecorded
+          ? observation.snapshot.failure
+          : null,
     );
   }
 
